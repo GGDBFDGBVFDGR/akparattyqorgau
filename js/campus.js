@@ -5,6 +5,7 @@
   const STORE = "campus-db-v3";
   const SESSION = "campus-session-v3";
   const FACE_STORE = "campus-faces-v1";
+  const FACE_MODEL = "ssd";
   const BACKUP_KEY = "campus-backup-key";
   const RPO_MS = { registry: 60 * 60 * 1000, lms: 4 * 60 * 60 * 1000, acs: 24 * 60 * 60 * 1000 };
 
@@ -708,7 +709,7 @@
     if (!rows) rows = target.faces || [];
     const known = new Set((target.users || []).map((u) => u.id));
     target.faces = rows
-      .filter((f) => known.has(f.userId) && faceVectors(f).length)
+      .filter((f) => f.model === FACE_MODEL && known.has(f.userId) && faceVectors(f).length)
       .map(({ image, ...f }) => f);
     sessionStorage.setItem(STORE, JSON.stringify(target));
     localStorage.setItem(FACE_STORE, JSON.stringify(target.faces));
@@ -2114,9 +2115,10 @@
 
   const FACE_LIB = "vendor/face-api/face-api.js";
   const FACE_MODELS = "vendor/face-api/model";
-  const FACE_MATCH_DISTANCE = 0.5;
-  const FACE_MIN_SCORE = 0.6;
+  const FACE_MATCH_DISTANCE = 0.4;
+  const FACE_MIN_SCORE = 0.7;
   const FACE_SAMPLES = 3;
+  const FACE_LOGIN_FRAMES = 2;
   let faceModelsTask = null;
 
   function prepareFaceModels() {
@@ -2134,14 +2136,14 @@
       })
         .then(() =>
           Promise.all([
-            window.faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODELS),
+            window.faceapi.nets.ssdMobilenetv1.loadFromUri(FACE_MODELS),
             window.faceapi.nets.faceLandmark68Net.loadFromUri(FACE_MODELS),
             window.faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODELS),
           ])
         )
         .then(() => ({
           faceapi: window.faceapi,
-          detector: new window.faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 }),
+          detector: new window.faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 }),
         }))
         .catch((err) => {
           faceModelsTask = null;
@@ -2170,6 +2172,10 @@
     const { detection, descriptor } = found[0];
     if (detection.score < FACE_MIN_SCORE) {
       return { sample: null, message: "Бет анық көрінбейді. Камераға тура қарап, жарықты көбейтіңіз." };
+    }
+    const box = detection.box;
+    if (!box || (box.width * box.height) / (width * height) < 0.06) {
+      return { sample: null, message: "Камераға жақындаңыз. Бет кадрдың үлкен бөлігін алуы керек." };
     }
     return { sample: Array.from(descriptor, (value) => Math.round(value * 100000) / 100000), message: "" };
   }
@@ -2287,27 +2293,43 @@
         render();
         return;
       }
-      const shot = captureFrame(video);
       const who = pendingUser;
       facePhase = "scan";
       flash = null;
-      render();
+      const scanBtn = document.getElementById("face-scan");
+      if (scanBtn) {
+        scanBtn.disabled = true;
+        scanBtn.textContent = "Тексерілуде…";
+      }
       (async () => {
-        let frame;
-        try {
-          frame = await describeFrame(shot);
-        } catch {
-          frame = { sample: null, message: "Бет тану модулі жүктелмеді." };
+        const frames = [];
+        for (let index = 0; index < FACE_LOGIN_FRAMES; index += 1) {
+          const live = document.getElementById("face-video");
+          if (!live?.videoWidth) {
+            frames.push({ sample: null, message: "Камера әлі дайын емес. Бетті кадрға түсіріп, қайталаңыз." });
+            break;
+          }
+          try {
+            frames.push(await describeFrame(captureFrame(live)));
+          } catch {
+            frames.push({ sample: null, message: "Бет тану модулі жүктелмеді." });
+            break;
+          }
+          if (index === 0) await new Promise((resolve) => window.setTimeout(resolve, 350));
         }
         if (loginStep !== "face" || pendingUser !== who) return;
-        const sample = faceVector(frame.sample);
-        const best = sample ? nearestFace(vectors, sample) : null;
+        const distances = frames.map((frame) => {
+          const sample = faceVector(frame.sample);
+          return sample ? nearestFace(vectors, sample) : null;
+        });
+        const missed = frames.find((frame, index) => distances[index] === null);
+        const best = missed ? null : Math.max(...distances);
         if (best === null || !(best < FACE_MATCH_DISTANCE)) {
-          log(who, "Face ID сәтсіз", best === null ? frame.message : `Қашықтық ${best.toFixed(2)}`);
+          log(who, "Face ID сәтсіз", best === null ? missed.message : `Қашықтық ${best.toFixed(2)}`);
           facePhase = "idle";
           flash = {
             type: "bad",
-            text: best === null ? `${frame.message} Сессия ашылмады.` : "Face ID сәйкес келмеді. Сессия ашылмады.",
+            text: best === null ? `${missed.message} Сессия ашылмады.` : "Face ID сәйкес келмеді. Сессия ашылмады.",
           };
           render();
           return;
@@ -2563,6 +2585,7 @@
         userId: user.id,
         at: Date.now(),
         by: session.name,
+        model: FACE_MODEL,
         vectors,
       });
       log(session, "Face ID базаға сақталды", `${user.name} · ${vectors.length} вектор`);
